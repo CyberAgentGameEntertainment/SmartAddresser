@@ -241,14 +241,23 @@ namespace SmartAddresser.Editor.Core.Models.Services
                 if (!addressableLabels.Contains(label))
                     _addressableSettingsAdapter.AddLabel(label, invokeModificationEvent);
 
-            // Remove old labels.
-            var oldLabels = entryAdapter.Labels.ToArray();
-            foreach (var label in oldLabels)
-                entryAdapter.SetLabel(label, false, invokeModificationEvent);
+            // Rewrite the labels only when they have changed.
+            // Removing and re-adding unchanged labels marks the entry dirty, which invalidates
+            // the settings hash and the FindAssetEntry cache, and makes the next lookup very slow.
+            // The labels are compared as a set, since the enumeration order of a HashSet is not guaranteed.
+            // When rewriting, add them in ordinal order, which is the same as the serialized order.
+            var newLabels = labels.ToArray();
+            Array.Sort(newLabels, string.CompareOrdinal);
+            var entryLabels = entryAdapter.Labels;
+            if (!entryLabels.SetEquals(newLabels))
+            {
+                var oldLabels = entryLabels.ToArray();
+                foreach (var label in oldLabels)
+                    entryAdapter.SetLabel(label, false, invokeModificationEvent);
 
-            // Add new labels.
-            foreach (var label in labels)
-                entryAdapter.SetLabel(label, true, invokeModificationEvent);
+                foreach (var label in newLabels)
+                    entryAdapter.SetLabel(label, true, invokeModificationEvent);
+            }
 
             return true;
         }
