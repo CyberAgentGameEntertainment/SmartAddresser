@@ -77,6 +77,7 @@ namespace SmartAddresser.Editor.Core.Models.LayoutRules
             return true;
         }
 
+        [Obsolete("This method is no longer used by SmartAddresser and will be removed in a future version.")]
         public bool TryProvideAddressAndAddressableGroup(
             string assetPath,
             Type assetType,

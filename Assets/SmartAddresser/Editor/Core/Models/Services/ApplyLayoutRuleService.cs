@@ -103,17 +103,13 @@ namespace SmartAddresser.Editor.Core.Models.Services
             out AddressableAssetGroup addressableGroup
         )
         {
-            if (doSetup)
-                return layoutRule.LayoutRule.TryProvideAddressAndAddressableGroup(assetPath,
-                    assetType,
-                    isFolder,
-                    true,
-                    out address,
-                    out addressableGroup);
-
-            // Same as LayoutRule.TryProvideAddressAndAddressableGroup, but only iterates the controlled rules.
+            // Address rules that are not under control never provide an address,
+            // so only the controlled rules are set up and checked.
             foreach (var addressRule in layoutRule.ControlledAddressRules)
             {
+                if (doSetup)
+                    addressRule.Setup();
+
                 if (addressRule.TryProvideAddress(assetPath, assetType, isFolder, out address))
                 {
                     addressableGroup = addressRule.AddressableGroup;
