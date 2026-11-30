@@ -1,6 +1,8 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using SmartAddresser.Editor.Core.Models.LayoutRules;
+using SmartAddresser.Editor.Core.Models.LayoutRules.AddressRules;
 using SmartAddresser.Editor.Foundation.AddressableAdapter;
 using SmartAddresser.Editor.Foundation.AssetDatabaseAdapter;
 using SmartAddresser.Editor.Foundation.SemanticVersioning;
@@ -13,7 +15,7 @@ namespace SmartAddresser.Editor.Core.Models.Services
     {
         private readonly IAddressableAssetSettingsAdapter _addressableSettingsAdapter;
         private readonly IAssetDatabaseAdapter _assetDatabaseAdapter;
-        private readonly LayoutRule[] _layoutRules;
+        private readonly LayoutRuleContext[] _layoutRules;
         private readonly IVersionExpressionParser _versionExpressionParser;
 
         public ApplyLayoutRuleService(
@@ -32,7 +34,7 @@ namespace SmartAddresser.Editor.Core.Models.Services
             IAssetDatabaseAdapter assetDatabaseAdapter
         )
         {
-            _layoutRules = layoutRules.ToArray();
+            _layoutRules = layoutRules.Select(x => new LayoutRuleContext(x)).ToArray();
             _addressableSettingsAdapter = addressableSettingsAdapter;
             _versionExpressionParser = versionExpressionParser;
             _assetDatabaseAdapter = assetDatabaseAdapter;
@@ -45,26 +47,24 @@ namespace SmartAddresser.Editor.Core.Models.Services
         {
             foreach (var layoutRule in _layoutRules)
                 if (doSetup)
-                    layoutRule.Setup();
+                    layoutRule.LayoutRule.Setup();
 
             // Add all entries to the addressable asset system.
             var removeTargetAssetGuids = new List<string>();
             foreach (var assetPath in _assetDatabaseAdapter.GetAllAssetPaths())
             {
                 var guid = _assetDatabaseAdapter.AssetPathToGUID(assetPath);
-                var result =
-                    _layoutRules.Any(x => TryAddEntry(x, guid, false, false, x.Settings.VersionExpression.Value));
+                var result = TryAddEntryWithAnyRule(guid, false);
 
                 if (!result)
                     removeTargetAssetGuids.Add(guid);
             }
 
             // If the address is not assigned by the LayoutRule and the entry belongs to the AddressableGroup under Control, remove the entry.
-            var controlGroupNames = _layoutRules
-                                    .SelectMany(x => x.AddressRules)
-                                    .Where(x => x.Control.Value)
-                                    .Select(x => x.AddressableGroup.Name)
-                                    .ToArray();
+            var controlGroupNames = new HashSet<string>(_layoutRules
+                                                        .SelectMany(x => x.ControlledAddressRules)
+                                                        .Where(x => x.AddressableGroup != null)
+                                                        .Select(x => x.AddressableGroup.Name));
             foreach (var guid in removeTargetAssetGuids)
             {
                 var entryAdapter = _addressableSettingsAdapter.FindAssetEntry(guid);
@@ -78,24 +78,94 @@ namespace SmartAddresser.Editor.Core.Models.Services
             _addressableSettingsAdapter.InvokeBatchModificationEvent();
         }
 
+        private bool IsControlGroup(string groupName)
+        {
+            // Read the group names every time instead of caching them, since the groups can be renamed
+            // without changing the rules.
+            foreach (var layoutRule in _layoutRules)
+            foreach (var addressRule in layoutRule.ControlledAddressRules)
+            {
+                var group = addressRule.AddressableGroup;
+                if (group != null && group.Name == groupName)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private bool TryProvideAddressAndAddressableGroup(
+            LayoutRuleContext layoutRule,
+            string assetPath,
+            Type assetType,
+            bool isFolder,
+            bool doSetup,
+            out string address,
+            out AddressableAssetGroup addressableGroup
+        )
+        {
+            if (doSetup)
+                return layoutRule.LayoutRule.TryProvideAddressAndAddressableGroup(assetPath,
+                    assetType,
+                    isFolder,
+                    true,
+                    out address,
+                    out addressableGroup);
+
+            // Same as LayoutRule.TryProvideAddressAndAddressableGroup, but only iterates the controlled rules.
+            foreach (var addressRule in layoutRule.ControlledAddressRules)
+            {
+                if (addressRule.TryProvideAddress(assetPath, assetType, isFolder, out address))
+                {
+                    addressableGroup = addressRule.AddressableGroup;
+                    return true;
+                }
+            }
+
+            address = null;
+            addressableGroup = null;
+            return false;
+        }
+
         public void Apply(string assetGuid, bool doSetup, bool invokeModificationEvent)
         {
-            var result = _layoutRules.Any(x => TryAddEntry(x, assetGuid, doSetup, false, x.Settings.VersionExpression.Value));
+            var result = TryAddEntryWithAnyRule(assetGuid, doSetup);
 
             // If the address is not assigned by the LayoutRule and the entry belongs to the AddressableGroup under Control, remove the entry.
-            var controlGroupNames = _layoutRules
-                                    .SelectMany(x => x.AddressRules)
-                                    .Where(x => x.Control.Value)
-                                    .Select(x => x.AddressableGroup.Name);
             if (!result)
             {
                 var entryAdapter = _addressableSettingsAdapter.FindAssetEntry(assetGuid);
-                if (entryAdapter != null && controlGroupNames.Contains(entryAdapter.GroupName))
+                if (entryAdapter != null && IsControlGroup(entryAdapter.GroupName))
                     _addressableSettingsAdapter.RemoveEntry(assetGuid, false);
             }
 
             if (invokeModificationEvent)
                 _addressableSettingsAdapter.InvokeBatchModificationEvent();
+        }
+
+        private bool TryAddEntryWithAnyRule(string assetGuid, bool doSetup)
+        {
+            if (_layoutRules.Length == 0)
+                return false;
+
+            // Resolve the asset information only once per asset, not once per layout rule.
+            var assetPath = _assetDatabaseAdapter.GUIDToAssetPath(assetGuid);
+            var assetType = _assetDatabaseAdapter.GetMainAssetTypeAtPath(assetPath);
+            var isFolder = _assetDatabaseAdapter.IsValidFolder(assetPath);
+
+            foreach (var layoutRule in _layoutRules)
+            {
+                if (TryAddEntry(layoutRule,
+                                assetGuid,
+                                assetPath,
+                                assetType,
+                                isFolder,
+                                doSetup,
+                                false,
+                                layoutRule.LayoutRule.Settings.VersionExpression.Value))
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -117,24 +187,24 @@ namespace SmartAddresser.Editor.Core.Models.Services
         ///     Returns false if no suitable layout rule was found.
         /// </returns>
         private bool TryAddEntry(
-            LayoutRule layoutRule,
+            LayoutRuleContext layoutRule,
             string assetGuid,
+            string assetPath,
+            Type assetType,
+            bool isFolder,
             bool doSetup,
             bool invokeModificationEvent,
             string versionExpression = null
         )
         {
-            var assetPath = _assetDatabaseAdapter.GUIDToAssetPath(assetGuid);
-            var assetType = _assetDatabaseAdapter.GetMainAssetTypeAtPath(assetPath);
-            var isFolder = _assetDatabaseAdapter.IsValidFolder(assetPath);
-
             // If the layout rule was not found, return false.
-            if (!layoutRule.TryProvideAddressAndAddressableGroup(assetPath,
-                                                                 assetType,
-                                                                 isFolder,
-                                                                 doSetup,
-                                                                 out var address,
-                                                                 out var addressableGroup))
+            if (!TryProvideAddressAndAddressableGroup(layoutRule,
+                                                      assetPath,
+                                                      assetType,
+                                                      isFolder,
+                                                      doSetup,
+                                                      out var address,
+                                                      out var addressableGroup))
                 return false;
 
             // If the layout rule is found but the addressable asset group has already been destroyed, return false.
@@ -145,9 +215,9 @@ namespace SmartAddresser.Editor.Core.Models.Services
             if (!string.IsNullOrEmpty(versionExpression))
             {
                 var comparator = _versionExpressionParser.CreateComparator(versionExpression);
-                var versionText = layoutRule.ProvideVersion(assetPath, assetType, isFolder, address, addressableGroup, doSetup);
+                var versionText = layoutRule.LayoutRule.ProvideVersion(assetPath, assetType, isFolder, address, addressableGroup, doSetup);
 
-                if (string.IsNullOrEmpty(versionText) && layoutRule.Settings.ExcludeUnversioned.Value)
+                if (string.IsNullOrEmpty(versionText) && layoutRule.LayoutRule.Settings.ExcludeUnversioned.Value)
                     return false;
 
                 // If the version is not satisfied, return false.
@@ -163,7 +233,7 @@ namespace SmartAddresser.Editor.Core.Models.Services
             entryAdapter.SetAddress(address, invokeModificationEvent);
 
             // Provide labels with addressable context (address and group).
-            var labels = layoutRule.ProvideLabels(assetPath, assetType, isFolder, address, addressableGroup, doSetup);
+            var labels = layoutRule.LayoutRule.ProvideLabels(assetPath, assetType, isFolder, address, addressableGroup, doSetup);
             
             // Add labels to addressable settings if not exists.
             var addressableLabels = _addressableSettingsAdapter.GetLabels();
@@ -186,6 +256,22 @@ namespace SmartAddresser.Editor.Core.Models.Services
         public void InvokeBatchModificationEvent()
         {
             _addressableSettingsAdapter.InvokeBatchModificationEvent();
+        }
+
+        private readonly struct LayoutRuleContext
+        {
+            public LayoutRuleContext(LayoutRule layoutRule)
+            {
+                LayoutRule = layoutRule;
+                ControlledAddressRules = layoutRule.AddressRules.Where(x => x.Control.Value).ToArray();
+            }
+
+            public LayoutRule LayoutRule { get; }
+
+            // Address rules that are not under control never provide an address, and most of the rules are often
+            // not under control, so skipping them greatly reduces the time to apply to many assets.
+            // They are collected when the service is created, so create a new service if the rules are changed.
+            public AddressRule[] ControlledAddressRules { get; }
         }
     }
 }
