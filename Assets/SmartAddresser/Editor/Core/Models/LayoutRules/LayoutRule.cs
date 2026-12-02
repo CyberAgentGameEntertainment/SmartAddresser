@@ -77,7 +77,6 @@ namespace SmartAddresser.Editor.Core.Models.LayoutRules
             return true;
         }
 
-        [Obsolete("This method is no longer used by SmartAddresser and will be removed in a future version.")]
         public bool TryProvideAddressAndAddressableGroup(
             string assetPath,
             Type assetType,
@@ -89,6 +88,10 @@ namespace SmartAddresser.Editor.Core.Models.LayoutRules
         {
             foreach (var addressRule in _addressRules)
             {
+                // Address rules that are not under control never provide an address, so skip them without setup.
+                if (!addressRule.Control.Value)
+                    continue;
+
                 if (doSetup)
                     addressRule.Setup();
 
