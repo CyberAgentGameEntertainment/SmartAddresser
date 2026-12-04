@@ -88,6 +88,10 @@ namespace SmartAddresser.Editor.Core.Models.LayoutRules
         {
             foreach (var addressRule in _addressRules)
             {
+                // Address rules that are not under control never provide an address, so skip them without setup.
+                if (!addressRule.Control.Value)
+                    continue;
+
                 if (doSetup)
                     addressRule.Setup();
 

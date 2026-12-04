@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using SmartAddresser.Editor.Core.Models.LayoutRules;
@@ -52,19 +53,17 @@ namespace SmartAddresser.Editor.Core.Models.Services
             foreach (var assetPath in _assetDatabaseAdapter.GetAllAssetPaths())
             {
                 var guid = _assetDatabaseAdapter.AssetPathToGUID(assetPath);
-                var result =
-                    _layoutRules.Any(x => TryAddEntry(x, guid, false, false, x.Settings.VersionExpression.Value));
+                var result = TryAddEntryWithAnyRule(guid, false);
 
                 if (!result)
                     removeTargetAssetGuids.Add(guid);
             }
 
             // If the address is not assigned by the LayoutRule and the entry belongs to the AddressableGroup under Control, remove the entry.
-            var controlGroupNames = _layoutRules
-                                    .SelectMany(x => x.AddressRules)
-                                    .Where(x => x.Control.Value)
-                                    .Select(x => x.AddressableGroup.Name)
-                                    .ToArray();
+            var controlGroupNames = new HashSet<string>(_layoutRules
+                                                        .SelectMany(x => x.AddressRules)
+                                                        .Where(x => x.Control.Value && x.AddressableGroup != null)
+                                                        .Select(x => x.AddressableGroup.Name));
             foreach (var guid in removeTargetAssetGuids)
             {
                 var entryAdapter = _addressableSettingsAdapter.FindAssetEntry(guid);
@@ -80,22 +79,60 @@ namespace SmartAddresser.Editor.Core.Models.Services
 
         public void Apply(string assetGuid, bool doSetup, bool invokeModificationEvent)
         {
-            var result = _layoutRules.Any(x => TryAddEntry(x, assetGuid, doSetup, false, x.Settings.VersionExpression.Value));
+            var result = TryAddEntryWithAnyRule(assetGuid, doSetup);
 
             // If the address is not assigned by the LayoutRule and the entry belongs to the AddressableGroup under Control, remove the entry.
-            var controlGroupNames = _layoutRules
-                                    .SelectMany(x => x.AddressRules)
-                                    .Where(x => x.Control.Value)
-                                    .Select(x => x.AddressableGroup.Name);
             if (!result)
             {
                 var entryAdapter = _addressableSettingsAdapter.FindAssetEntry(assetGuid);
-                if (entryAdapter != null && controlGroupNames.Contains(entryAdapter.GroupName))
+                if (entryAdapter != null && IsControlGroup(entryAdapter.GroupName))
                     _addressableSettingsAdapter.RemoveEntry(assetGuid, false);
             }
 
             if (invokeModificationEvent)
                 _addressableSettingsAdapter.InvokeBatchModificationEvent();
+        }
+
+        private bool IsControlGroup(string groupName)
+        {
+            foreach (var layoutRule in _layoutRules)
+            foreach (var addressRule in layoutRule.AddressRules)
+            {
+                if (!addressRule.Control.Value)
+                    continue;
+
+                var group = addressRule.AddressableGroup;
+                if (group != null && group.Name == groupName)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private bool TryAddEntryWithAnyRule(string assetGuid, bool doSetup)
+        {
+            if (_layoutRules.Length == 0)
+                return false;
+
+            // Resolve the asset information only once per asset, not once per layout rule.
+            var assetPath = _assetDatabaseAdapter.GUIDToAssetPath(assetGuid);
+            var assetType = _assetDatabaseAdapter.GetMainAssetTypeAtPath(assetPath);
+            var isFolder = _assetDatabaseAdapter.IsValidFolder(assetPath);
+
+            foreach (var layoutRule in _layoutRules)
+            {
+                if (TryAddEntry(layoutRule,
+                                assetGuid,
+                                assetPath,
+                                assetType,
+                                isFolder,
+                                doSetup,
+                                false,
+                                layoutRule.Settings.VersionExpression.Value))
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -119,15 +156,14 @@ namespace SmartAddresser.Editor.Core.Models.Services
         private bool TryAddEntry(
             LayoutRule layoutRule,
             string assetGuid,
+            string assetPath,
+            Type assetType,
+            bool isFolder,
             bool doSetup,
             bool invokeModificationEvent,
             string versionExpression = null
         )
         {
-            var assetPath = _assetDatabaseAdapter.GUIDToAssetPath(assetGuid);
-            var assetType = _assetDatabaseAdapter.GetMainAssetTypeAtPath(assetPath);
-            var isFolder = _assetDatabaseAdapter.IsValidFolder(assetPath);
-
             // If the layout rule was not found, return false.
             if (!layoutRule.TryProvideAddressAndAddressableGroup(assetPath,
                                                                  assetType,
@@ -171,14 +207,23 @@ namespace SmartAddresser.Editor.Core.Models.Services
                 if (!addressableLabels.Contains(label))
                     _addressableSettingsAdapter.AddLabel(label, invokeModificationEvent);
 
-            // Remove old labels.
-            var oldLabels = entryAdapter.Labels.ToArray();
-            foreach (var label in oldLabels)
-                entryAdapter.SetLabel(label, false, invokeModificationEvent);
+            // Rewrite the labels only when they have changed.
+            // Removing and re-adding unchanged labels marks the entry dirty, which invalidates
+            // the settings hash and the FindAssetEntry cache, and makes the next lookup very slow.
+            // The labels are compared as a set, since the enumeration order of a HashSet is not guaranteed.
+            // When rewriting, add them in ordinal order, which is the same as the serialized order.
+            var newLabels = labels.ToArray();
+            Array.Sort(newLabels, string.CompareOrdinal);
+            var entryLabels = entryAdapter.Labels;
+            if (!entryLabels.SetEquals(newLabels))
+            {
+                var oldLabels = entryLabels.ToArray();
+                foreach (var label in oldLabels)
+                    entryAdapter.SetLabel(label, false, invokeModificationEvent);
 
-            // Add new labels.
-            foreach (var label in labels)
-                entryAdapter.SetLabel(label, true, invokeModificationEvent);
+                foreach (var label in newLabels)
+                    entryAdapter.SetLabel(label, true, invokeModificationEvent);
+            }
 
             return true;
         }
